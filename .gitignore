@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.log
+*.png
+*.jpg
+*.jpeg
+*.webp
+learned_questions.json
+learned_questions.tmp
+
+.backup-v*/
