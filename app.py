@@ -12,8 +12,8 @@ if sys.platform=='win32':
     except Exception: pass
 class Coach:
     def __init__(self,root):
-        self.root=root;root.title('小宁 · 生存大冒险指南 v1.14')
-        height=min(850,max(440,root.winfo_screenheight()-90));root.geometry(f'500x{height}');root.minsize(470,min(610,height))
+        self.root=root;root.title('小宁 · 生存大冒险指南 v1.15')
+        height=min(850,max(440,root.winfo_screenheight()-90));root.geometry(f'500x{height}');root.minsize(470,min(680,height))
         self.timer=None;self.rect=None;self.hwnd=None;self.running=False;self.generation=0;self.busy=False;self.ocr=None
         self.qin=queue.Queue();self.qout=queue.Queue();self.learned=learned.load();self.last_ocr=None;self.last_confirmed=None;self.top_candidate=None
         self.stage=None;self.seen=[];self.last_event=None;self.last_q=None;self.stable=None;self.stable_count=0
@@ -24,40 +24,109 @@ class Coach:
         self.build(); threading.Thread(target=self.worker,daemon=True).start()
         root.after(100,self.poll);root.protocol('WM_DELETE_WINDOW',self.close)
     def build(self):
-        f=ttk.Frame(self.root,padding=14);f.pack(fill='both',expand=True)
-        ttk.Label(f,text='生存大冒险 · 智能推荐',font=('Microsoft YaHei UI',18,'bold')).pack(anchor='w')
-        ttk.Label(f,text='本地识别 · 不截图存盘 · 不自动点击',foreground='#447060').pack(anchor='w',pady=(0,8))
+        # Presentation only: the OCR, solver, and existing controls are unchanged.
+        bg='#101820'; panel='#19252D'; field='#111D25'; border='#31444C'
+        ink='#E6EDEB'; muted='#A0B3B5'; mint='#8CE0B5'; gold='#F0C47B'
+        style=ttk.Style(self.root);style.theme_use('clam')
+        self.root.configure(bg=bg)
+        self.root.option_add('*Font', '{Microsoft YaHei UI} 10')
+        style.configure('.',background=bg,foreground=ink,font=('Microsoft YaHei UI',10),bordercolor=border,lightcolor=border,darkcolor=border)
+        style.configure('TFrame',background=bg)
+        style.configure('Card.TFrame',background=panel,borderwidth=1,relief='solid')
+        style.configure('TLabel',background=bg,foreground=ink)
+        style.configure('Card.TLabel',background=panel,foreground=ink)
+        style.configure('Muted.TLabel',background=bg,foreground=muted,font=('Microsoft YaHei UI',9))
+        style.configure('Caption.TLabel',background=panel,foreground=muted,font=('Microsoft YaHei UI',9))
+        style.configure('TButton',background='#293B44',foreground=ink,relief='flat',padding=(9,5),borderwidth=0)
+        style.map('TButton',background=[('disabled','#212D35'),('pressed','#42535C'),('active','#3B505A')],foreground=[('disabled','#718187')])
+        style.configure('Accent.TButton',background='#87D5AE',foreground='#132B24',font=('Microsoft YaHei UI',10,'bold'),padding=(10,5))
+        style.map('Accent.TButton',background=[('disabled','#253B35'),('pressed','#67B48C'),('active','#A5EBC5')],foreground=[('disabled','#7D968B')])
+        style.configure('TCheckbutton',background=bg,foreground=muted,indicatorbackground=field,indicatorforeground=mint)
+        style.map('TCheckbutton',background=[('active',bg)],indicatorbackground=[('selected','#76C79E')])
+        for name in ('TCombobox','TEntry','TSpinbox'):
+            style.configure(name,fieldbackground=field,background='#293B44',foreground=ink,insertcolor=ink,arrowcolor=mint,padding=4,borderwidth=1)
+            style.map(name,fieldbackground=[('readonly',field)],foreground=[('readonly',ink)],selectbackground=[('readonly','#345148')],selectforeground=[('readonly',ink)])
+        style.configure('Stat.TEntry',font=('Microsoft YaHei UI',12,'bold'),foreground=mint,fieldbackground=field,padding=(5,2))
+        style.configure('Vertical.TScrollbar',background='#33464C',troughcolor=field,arrowcolor=muted,borderwidth=0)
+        style.configure('Adventure.Horizontal.TProgressbar',background='#80CDAC',troughcolor='#2D3D42',borderwidth=0,lightcolor='#80CDAC',darkcolor='#80CDAC',thickness=5)
+        self.root.option_add('*TCombobox*Listbox.background',field)
+        self.root.option_add('*TCombobox*Listbox.foreground',ink)
+        self.root.option_add('*TCombobox*Listbox.selectBackground','#365B4C')
+        self.root.option_add('*TCombobox*Listbox.selectForeground',ink)
+
+        f=ttk.Frame(self.root,padding=(12,10));f.pack(fill='both',expand=True)
+        header=ttk.Frame(f);header.pack(fill='x')
+        ttk.Label(header,text='生存大冒险',font=('Microsoft YaHei UI',19,'bold'),foreground=ink).pack(side='left')
+        tk.Label(header,text=' v1.15  ',fg=mint,bg='#253F38',font=('Segoe UI',9,'bold'),padx=5,pady=3).pack(side='right')
+        ttk.Label(f,text='小宁 · 智能推荐   /   本地识别 · 不保存截图 · 不自动点击',style='Muted.TLabel').pack(anchor='w',pady=(0,8))
+
         b=ttk.Frame(f);b.pack(fill='x')
-        ttk.Button(b,text='① 定位游戏窗口',command=self.bind_game).pack(side='left')
-        ttk.Button(b,text='手动框选',command=self.select).pack(side='left',padx=(3,0))
-        self.start=ttk.Button(b,text='② 开始识别',command=self.toggle);self.start.pack(side='left',padx=6)
+        ttk.Button(b,text='定位游戏窗口',command=self.bind_game).pack(side='left')
+        ttk.Button(b,text='手动框选',command=self.select).pack(side='left',padx=5)
+        self.start=ttk.Button(b,text='▶ 开始识别',command=self.toggle,style='Accent.TButton');self.start.pack(side='left')
         ttk.Checkbutton(b,text='置顶',variable=self.top,command=lambda:self.root.attributes('-topmost',self.top.get())).pack(side='right')
-        ttk.Label(f,textvariable=self.status,wraplength=460,foreground='#78581d').pack(anchor='w',pady=8)
-        info=ttk.LabelFrame(f,text='识别结果（不可靠时请手动核对）',padding=8);info.pack(fill='x')
-        ttk.Label(info,text='选择角色').grid(row=0,column=0,columnspan=2,sticky='w')
-        self.roles=ttk.Combobox(info,state='readonly',values=list(ROLES),textvariable=self.role,width=18)
-        self.roles.grid(row=0,column=2,columnspan=4,sticky='ew');self.roles.bind('<<ComboboxSelected>>',self.select_role)
-        info.grid_columnconfigure(2,weight=1)
-        self.cb=ttk.Combobox(info,state='readonly',values=NAMES,textvariable=self.event,width=22)
-        self.cb.grid(row=1,column=0,columnspan=3,sticky='ew');self.cb.bind('<<ComboboxSelected>>',self.event_selected)
-        ttk.Label(info,text='题号').grid(row=1,column=3)
-        ttk.Spinbox(info,from_=1,to=10,textvariable=self.q,width=4).grid(row=1,column=4)
-        ttk.Button(info,text='新一轮',command=self.reset).grid(row=1,column=5)
+        status_label=ttk.Label(f,textvariable=self.status,wraplength=460,foreground=gold,font=('Microsoft YaHei UI',9))
+        status_label.pack(fill='x',pady=(4,5))
+
+        info=ttk.Frame(f,style='Card.TFrame',padding=(10,5));info.pack(fill='x')
+        ttk.Label(info,text='角色与六维',style='Card.TLabel',font=('Microsoft YaHei UI',11,'bold')).grid(row=0,column=0,columnspan=3,sticky='w',pady=(0,4))
+        ttk.Label(info,text='识别不准时可手动校对',style='Caption.TLabel').grid(row=0,column=3,columnspan=3,sticky='e',pady=(0,4))
+        self.roles=ttk.Combobox(info,state='readonly',values=list(ROLES),textvariable=self.role,width=14)
+        self.roles.grid(row=1,column=0,columnspan=6,sticky='ew',pady=(0,5));self.roles.bind('<<ComboboxSelected>>',self.select_role)
+        self.cb=ttk.Combobox(info,state='readonly',values=NAMES,textvariable=self.event,width=16)
+        self.cb.grid(row=2,column=0,columnspan=3,sticky='ew',padx=(0,5));self.cb.bind('<<ComboboxSelected>>',self.event_selected)
+        ttk.Label(info,text='题号',style='Caption.TLabel').grid(row=2,column=3,sticky='e')
+        ttk.Spinbox(info,from_=1,to=10,textvariable=self.q,width=3).grid(row=2,column=4,sticky='ew',padx=4)
+        ttk.Button(info,text='新一轮',command=self.reset).grid(row=2,column=5,sticky='e')
+        stats_frame=ttk.Frame(info,style='Card.TFrame')
+        stats_frame.grid(row=3,column=0,columnspan=6,sticky='ew',pady=(4,0))
+        for col in range(3):stats_frame.grid_columnconfigure(col,weight=1,uniform='stat')
         for j,a in enumerate(ATTR):
-            r=2+j//3;c=2*(j%3)
-            ttk.Label(info,text=a).grid(row=r,column=c,pady=5)
-            ttk.Entry(info,textvariable=self.stats[j],width=5).grid(row=r,column=c+1,pady=5,sticky='w')
-        ttk.Button(info,text='手动核对并推荐',command=self.manual).grid(row=4,column=0,columnspan=3,pady=(3,0),sticky='ew')
-        ttk.Button(info,text='记住此题（仅文本）',command=self.remember).grid(row=4,column=3,columnspan=3,pady=(3,0),sticky='ew')
-        self.quick=ttk.Button(info,text='确认首选候选',command=self.confirm_candidate,state='disabled');self.quick.grid(row=5,column=0,columnspan=6,sticky='ew',pady=(3,0))
-        ttk.Label(f,textvariable=self.progress,font=('Microsoft YaHei UI',13,'bold'),foreground='#285849').pack(anchor='w',pady=(8,2))
-        ttk.Label(f,textvariable=self.frame,wraplength=460).pack(anchor='w',pady=(3,2))
-        ttk.Label(f,textvariable=self.summary,font=('Microsoft YaHei UI',14,'bold'),foreground='#205b45',wraplength=460).pack(anchor='w',pady=(8,4))
-        result_frame=ttk.Frame(f);result_frame.pack(fill='both',expand=True)
+            stat=tk.Frame(stats_frame,bg=field,padx=6,pady=2)
+            stat.grid(row=j//3,column=j%3,sticky='ew',padx=(0,4) if j%3!=2 else 0,pady=(0,4))
+            tk.Label(stat,text=a,fg=gold if j==5 else muted,bg=field,font=('Microsoft YaHei UI',9)).pack(side='left')
+            ttk.Entry(stat,textvariable=self.stats[j],width=4,justify='center',style='Stat.TEntry').pack(side='right',fill='x',expand=True,padx=(5,0))
+        for c in (1,3,5):info.grid_columnconfigure(c,weight=1)
+        ttk.Button(info,text='手动校对并推荐',command=self.manual).grid(row=5,column=0,columnspan=3,sticky='ew',padx=(0,4),pady=(7,0))
+        ttk.Button(info,text='记住此题（仅文本）',command=self.remember).grid(row=5,column=3,columnspan=3,sticky='ew',pady=(7,0))
+        self.quick=ttk.Button(info,text='确认首选候选',command=self.confirm_candidate,state='disabled');self.quick.grid(row=6,column=0,columnspan=6,sticky='ew',pady=(4,0))
+
+        # Live progress and recommendation use existing StringVars.
+        meter=ttk.Frame(f);meter.pack(fill='x',pady=(9,3))
+        ttk.Label(meter,textvariable=self.progress,font=('Microsoft YaHei UI',12,'bold'),foreground=gold).pack(anchor='w')
+        self.bar=ttk.Progressbar(meter,style='Adventure.Horizontal.TProgressbar',maximum=10,value=0)
+        self.bar.pack(fill='x',pady=(4,0))
+        def sync_meter(*_):
+            import re
+            match=re.search(r'(\d+)\s*/\s*10',self.progress.get())
+            self.bar.configure(value=max(0,min(10,int(match.group(1)))) if match else 0)
+        self.progress.trace_add('write',sync_meter);sync_meter()
+        rec=tk.Frame(f,bg='#203B34',highlightbackground='#446D56',highlightthickness=1,padx=10,pady=6)
+        rec.pack(fill='x',pady=(2,3))
+        tk.Label(rec,text='当前推荐',fg=mint,bg='#203B34',font=('Microsoft YaHei UI',9,'bold')).pack(anchor='w')
+        summary_label=tk.Label(rec,textvariable=self.summary,fg='#D1F6DF',bg='#203B34',font=('Microsoft YaHei UI',14,'bold'),wraplength=440,justify='left',anchor='w')
+        summary_label.pack(fill='x',anchor='w')
+        # Keep OCR details accessible without using up the results area.
+        details=ttk.Frame(f);details.pack(fill='x')
+        show_frame=tk.BooleanVar(value=False)
+        frame_label=ttk.Label(details,textvariable=self.frame,style='Muted.TLabel',wraplength=460,justify='left')
+        def toggle_details():
+            if show_frame.get():frame_label.pack(fill='x',pady=(2,4))
+            else:frame_label.pack_forget()
+        ttk.Checkbutton(details,text='显示识别原文',variable=show_frame,command=toggle_details).pack(anchor='w')
+        result_frame=ttk.Frame(f,style='Card.TFrame');result_frame.pack(fill='both',expand=True,pady=(4,0))
         scrollbar=ttk.Scrollbar(result_frame,orient='vertical');scrollbar.pack(side='right',fill='y')
-        self.result=tk.Text(result_frame,height=11,yscrollcommand=scrollbar.set,wrap='word',font=('Microsoft YaHei UI',10),relief='flat',background='#f2f4f0',padx=8,pady=8)
+        self.result=tk.Text(result_frame,height=5,width=30,yscrollcommand=scrollbar.set,wrap='word',font=('Microsoft YaHei UI',10),relief='flat',background=panel,foreground=ink,insertbackground=mint,selectbackground='#345148',padx=9,pady=8,highlightthickness=0,spacing1=0,spacing3=0)
+        self.result.tag_configure('option',foreground=ink,font=('Microsoft YaHei UI',10,'bold'),spacing1=4)
+        self.result.tag_configure('best',foreground=mint,background='#28463C',font=('Microsoft YaHei UI',10,'bold'),spacing1=4,spacing3=1)
+        self.result.tag_configure('meta',foreground=muted,font=('Microsoft YaHei UI',9))
         self.result.pack(side='left',fill='both',expand=True);scrollbar.configure(command=self.result.yview);self.result.configure(state='disabled')
-        ttk.Label(f,text='题库：2026-09 社区资料，非官方。估计分不是保证。',foreground='#666666',wraplength=460).pack(anchor='w',pady=(5,0))
+        ttk.Label(f,text='社区题库 · 2026-09  /  非官方 · 估分不保证',style='Muted.TLabel').pack(anchor='w',pady=(5,0))
+        def resize(e):
+            if e.widget is f:
+                width=max(290,e.width-26)
+                status_label.configure(wraplength=width);frame_label.configure(wraplength=width);summary_label.configure(wraplength=max(250,width-22))
+        f.bind('<Configure>',resize)
     def clear(self,summary='等待识别…',body=''):
         self.summary.set(summary);self.result.configure(state='normal');self.result.delete('1.0','end');self.result.insert('end',body);self.result.configure(state='disabled')
     def reset(self):
@@ -287,7 +356,13 @@ class Coach:
             if r.get('route_note'):flag+='（'+r['route_note']+'）'
             pred=f"预计本轮总分 {score+r['total']:.1f}" if score is not None else f"本关及后续估计 {r['total']:.1f}"
             buf.append(f"{r['index']}. {r['text']}{flag}\n  本关{r['score']}分 · {'成功' if r['success'] else '失败'} · 属性{changes}\n  {pred}分"+(' · 数据待核' if r['uncertain'] else ''))
-        self.result.configure(state='normal');self.result.delete('1.0','end');self.result.insert('end','\n\n'.join(buf));self.result.configure(state='disabled')
+        self.result.configure(state='normal');self.result.delete('1.0','end')
+        for i,(r,block) in enumerate(zip(sorted(rows,key=lambda x:x['index']),buf)):
+            if i:self.result.insert('end','\n')
+            headline,_,body=block.partition('\n')
+            self.result.insert('end',headline+'\n','best' if r==best else 'option')
+            self.result.insert('end',body,'meta')
+        self.result.configure(state='disabled')
     def close(self):
         self.pause();self.qin.put(None)
         if self.ocr:
