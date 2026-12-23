@@ -1,5 +1,5 @@
 """Independent local game-advice algorithm. See data/LICENSE.txt for source data."""
-import json, re, math, functools, difflib, itertools
+import json, re, math, functools, difflib, itertools, unicodedata
 from question_hints import HINTS
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
@@ -19,7 +19,7 @@ for name in NAMES:
     stage=EVENTS[name]['stage']
     RULES.append(tuple((vec(o['require'] or {}),vec(o['success']),vec(o['fail']),
                   bool(o.get('always_fail')),bool(o.get('_uncertain'))) for o in EVENTS[name]['options']))
-def normalize(s): return re.sub(r'[^\w\u4e00-\u9fff]','',s.lower()).replace('_','')
+def normalize(s): return re.sub(r'[^\w\u4e00-\u9fff]','',unicodedata.normalize('NFKC',s).casefold()).replace('_','')
 def ordered_overlap(a,b):
     prev=[0]*(len(b)+1)
     for x in a:
@@ -46,10 +46,31 @@ OBSERVED_HINTS={
     '金之祖巫':[['勇闯未央宫','决战金之祖巫'],['我要跟你做朋友','土豪爷爷'],['引到玄武门'],['溜之大吉']],
     '圣诞老人':[['偷走圣诞老公公的坐骑','偷走坐骑'],['暴打','一顿暴打'],['要礼包','要礼物','含情脉脉'],['悄悄离去','什么也不做']],
 }
+# Additional possible option paraphrases (not claimed as verbatim game text).
+# Keep scene names separate from event names: 普陀山脚 also appears in 水之祖巫.
+OBSERVED_HINTS['四头虫']=[
+    ['帮助四头虫','帮四头','助四头虫','四头怪'],
+    ['帮助黑影','帮那个黑影','黑影一边','黑影一方'],
+    ['出面调停','调停','劝和','劝架','劝说双方','上前调解','调和','制止争斗'],
+    ['逃离现场','迅速离开','赶紧离开','溜之大吉','逃之夭夭','逃离','不参与'],
+]
+OBSERVED_HINTS['水之祖巫']=[
+    ['乘船去湖中心','湖中心一探究竟'],
+    ['潜入湖底','决战水之祖巫'],
+    ['大喊大叫','把怪物引出来'],
+    ['东海龙宫','龙宫的伙伴'],
+]
+SCENE_HINTS={
+    '四头虫': ('普陀山脚','普陀山下','普陀山麓','普陀山角'),
+}
+SCENE_SIGNATURES={
+    '四头虫': ((0,('四头虫','四头','四头怪')),(1,('黑影',))),
+}
 QUESTION_HINTS={
     '圣诞老人':['圣诞老公公','圣诞老人','失眠.*钻烟囱'],
     '观音vs通天':['观音.*阻止.*通天','阻止.*通天.*十二祖巫'],
     '观音邀请加阵营':['观音.*邀请.*阵营'],
+    '水之祖巫':['法华灵洞','湖中央.*漩涡'],
 }
 def recognize(question,lines,learned=(),stage_hint=None):
     if len(lines)!=4:return None,0.0,[]
@@ -81,6 +102,12 @@ def recognize(question,lines,learned=(),stage_hint=None):
         if len(normalize(name))>=3 and normalize(name) in q:longest=max(longest,len(normalize(name)))
         qbonus=.30 if longest>=5 else .26 if longest>=3 else .18 if longest==2 else .23 if legacy else 0.
         if legacy:qbonus=max(qbonus,.24)
+        # Shared landmarks are only weak evidence and must agree with an event-specific
+        # option in the original table position, never a name match on the place alone.
+        scene=any(normalize(k) in q for k in SCENE_HINTS.get(name,()))
+        signature=any(any(normalize(k) in norm_lines[j] for k in ks)
+                      for j,ks in SCENE_SIGNATURES.get(name,()))
+        scene_bonus=.12 if scene and signature else 0.
         aliases=[]
         for j,o in enumerate(opts):
             aa=[o['text']]+curated[j+1]+OBSERVED_HINTS.get(name,[[],[],[],[]])[j]
@@ -93,10 +120,10 @@ def recognize(question,lines,learned=(),stage_hint=None):
         # permutation matches far better than the expected alignment.
         best_order=max(sum(matrix[j][perm[j]] for j in range(4))/4 for perm in itertools.permutations(range(4)))
         order_ok=best_order-aligned<=.19
-        ranked.append((aligned+qbonus,i,ms,qbonus,order_ok,aligned))
+        ranked.append((aligned+qbonus+scene_bonus,i,ms,qbonus,order_ok,aligned,scene_bonus))
     if not ranked:return None,0.0,[]
     ranked.sort(reverse=True,key=lambda row:row[0])
-    top,i,ms,qbonus,order_ok,aligned=ranked[0]
+    top,i,ms,qbonus,order_ok,aligned,scene_bonus=ranked[0]
     margin=top-ranked[1][0] if len(ranked)>1 else top
     candidates=[(NAMES[j],round(min(v,1),2)) for v,j,*rest in ranked[:3]]
     good=sum(x>=.55 for x in ms);strong=sum(x>=.78 for x in ms)
@@ -105,7 +132,14 @@ def recognize(question,lines,learned=(),stage_hint=None):
     title_case=qbonus>=.23 and good>=2 and strong>=1 and aligned>=.39 and margin>=.14
     soft_title_case=qbonus>=.18 and good>=3 and aligned>=.47 and margin>=.13
     options_case=good>=3 and aligned>=.61 and margin>=.14
-    enough=(title_case or soft_title_case or options_case) and order_ok
+    # Extra corroboration: an option is independently distinctive when competing
+    # events cannot match that same option position nearly as well. One readable
+    # option or a shared place is never enough, even with a very large score margin.
+    distinct=sum(m>=.78 and m-max((row[2][j] for row in ranked[1:]),default=0.)>=.16
+                 for j,m in enumerate(ms))
+    partial_options_case=strong>=3 and distinct>=2 and aligned>=.55 and margin>=.18
+    scene_case=scene_bonus>0 and good>=3 and strong>=2 and distinct>=2 and aligned>=.48 and margin>=.18
+    enough=(title_case or soft_title_case or options_case or partial_options_case or scene_case) and order_ok
     if not enough:return None,min(top,1),candidates
     return i,min(top,1),candidates
 @functools.lru_cache(maxsize=120000)
@@ -191,9 +225,12 @@ def recommend(event,state,q,seen=()):
     if STAGE.get(q)!=EVENTS[NAMES[event]]['stage']:raise ValueError('题号与阶段不符，请核对')
     next_same=q<10 and STAGE[q+1]==STAGE[q]
     seen2=tuple(sorted(set(seen)|{event})) if next_same else ()
-    # Exact one future ply, plus cached smoothed estimate on the later stages.
-    # Endgame (last two questions) is exact on the assumed uniform model.
-    depth=1
+    # Three future plies: evaluate attainable routes from the actual six attributes.
+    # The last four questions are exact under the uniform remaining-event model.
+    # Earlier stages use the smoothed threshold/health estimate at the leaf.
+    # No fixed role or attribute weights: the starting and observed state determines
+    # which target thresholds and multi-attribute combinations are worth pursuing.
+    depth=3
     rows=[]
     results=[outcome(tuple(state),event,i) for i in range(4)]
     for i,o in enumerate(EVENTS[NAMES[event]]['options']):
@@ -203,4 +240,20 @@ def recommend(event,state,q,seen=()):
         if uncertain and q<10:val-=.4
         rows.append(dict(index=i+1,text=o['text'],score=score,after=after,success=success,
                          uncertain=uncertain,dominated=dominated,total=round(val,2),value=val,delta=tuple(a-b for a,b in zip(after,state))))
-    return sorted(rows,key=lambda r:(not r['dominated'],r['value'],r['score'],not r['uncertain'],r['after'][-1],sum(r['after'][:-1]),-r['index']),reverse=True)
+    ranked=sorted(rows,key=lambda r:(not r['dominated'],r['value'],r['score'],not r['uncertain'],r['after'][-1],estimate(r['after'],q+1),-r['index']),reverse=True)
+    best=ranked[0]
+    # Opening predictions are approximate; a sub-one-point lead is not reliable.
+    # Compare only equally scoring, equally healthy, confirmed non-dominated choices.
+    # Prefer the actual route with better coverage of final-stage joint thresholds;
+    # do not force a particular role or answer, discard health, or falsify point estimates.
+    if q<=3 and not best['uncertain']:
+        comparable=[r for r in ranked if not r['dominated'] and not r['uncertain'] and r['score']==best['score'] and r['after'][-1]==best['after'][-1] and best['value']-r['value']<=1.0]
+        def terminal_reach(r):
+            state=r['after']; scale=max(1.,.3+.3*(10-q))
+            return sum(max(math.exp(-sum(max(0,b-a) for a,b in zip(state,req) if b>0)/scale) for req,yes,no,always,uncertain in RULES[e] if not always) for e in GROUP[5])/len(GROUP[5])
+        if len(comparable)>1:
+            chosen=max(comparable,key=lambda r:(terminal_reach(r),r['value']))
+            if chosen is not best:
+                chosen['route_note']='近似同分，优先终局门槛'
+                ranked.remove(chosen);ranked.insert(0,chosen)
+    return ranked

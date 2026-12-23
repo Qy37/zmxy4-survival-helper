@@ -1,6 +1,6 @@
 import unittest
 from solver import *
-from ocr import parse_num,agree_numbers,progress_question,PROGRESS_X,digit_mask,locate_from_lines
+from ocr import parse_num,agree_numbers,progress_question,PROGRESS_X,digit_mask,locate_from_lines,text_rois,text_ink_image,recover_text,read_frame
 from PIL import Image,ImageDraw
 from roles import ROLES,role_from_text,initial_fallback
 from game_window import is_game
@@ -14,6 +14,110 @@ class SolverTest(unittest.TestCase):
         self.assertEqual(sum(len(e['options']) for e in EVENTS.values()),164)
         for i,k in enumerate(NAMES):
             self.assertEqual(recognize(k,[x['text'] for x in EVENTS[k]['options']])[0],i,k)
+    def test_no_event_name_all_41_and_missing_option(self):
+        # Title deliberately has no event name or keyword; options alone must identify.
+        for i,k in enumerate(NAMES):
+            ls=[x['text'] for x in EVENTS[k]['options']]
+            stage=EVENTS[k]['stage']
+            self.assertEqual(recognize('你走了一段路接下来你会',ls,stage_hint=stage)[0],i,k)
+            for missing in range(4):
+                clipped=ls.copy();clipped[missing]=''
+                self.assertEqual(recognize('你走了一段路接下来你会',clipped,stage_hint=stage)[0],i,(k,missing))
+    def test_putuo_four_head_context_and_stage(self):
+        # User reported the actual title lacks 四头虫; these are synthetic OCR/paraphrase replays,
+        # not assertions about the verbatim game question.
+        q='你来到了普陀山脚你会'
+        idx=NAMES.index('四头虫')
+        for ls in [
+            ['帮四头虫','帮黑影','调解','逃开'],
+            ['帮其中一方','站在黑影一边','出面调停','赶紧溜之大吉'],
+            ['','站在黑影一边','劝和','逃离现场'],
+            ['出手帮四头','站在那个人一边','劝和','迅速离开'],
+        ]:
+            self.assertEqual(recognize(q,ls,stage_hint=3)[0],idx,ls)
+        self.assertIsNone(recognize(q,['关闭','帮助黑影','劝和','退出'],stage_hint=3)[0])
+        self.assertIsNone(recognize(q,['帮助四头虫','帮助黑影','关闭','退出'],stage_hint=3)[0])
+        self.assertIsNone(recognize(q,['帮黑影','帮四头虫','调解','逃开'],stage_hint=3)[0])
+        self.assertIsNone(recognize(q,['帮四头虫','帮黑影','调解','逃开'],stage_hint=5)[0])
+        water=['乘船去湖中心一探究竟','潜入湖底决战水之祖巫','大喊大叫把怪物引出来','找东海龙宫的伙伴来帮忙']
+        self.assertEqual(recognize(q+'湖中央的漩涡底下正是法华灵洞',water)[0],NAMES.index('水之祖巫'))
+        self.assertIsNone(recognize(q,water,stage_hint=3)[0])
+    def test_wide_text_regions_and_retry(self):
+        rois=text_rois(UI['layout'])
+        self.assertEqual(len(rois),5)
+        for r in rois:
+            self.assertGreaterEqual(r[0]+r[2],1050)
+        with Image.new('RGB',(3,1),(20,40,20)) as im:
+            im.putpixel((1,0),(255,165,0));im.putpixel((2,0),(238,238,238))
+            with text_ink_image(im,True) as q, text_ink_image(im,False) as o:
+                self.assertEqual(q.getpixel((1,0)),(0,0,0))
+                self.assertEqual(q.getpixel((2,0)),(255,255,255))
+                self.assertEqual(o.getpixel((2,0)),(0,0,0))
+                self.assertEqual(o.getpixel((0,0)),(255,255,255))
+        class Reader:
+            def __init__(self,alt):self.alt=alt;self.calls=0
+            def read(self,images,languages):
+                self.calls+=1
+                self.assertions=(len(images),languages)
+                return self.alt
+        with Image.new('RGB',(1147,720)) as im:
+            q='普陀山脚';ls=['','','','']
+            alt=[q,'帮四头虫','帮黑影','调解','逃开'];reader=Reader(alt)
+            self.assertEqual(recover_text(reader,im,q,ls,4,(3,4,3,5,3,3)),(q,alt[1:]))
+            self.assertEqual(reader.calls,1)
+            self.assertEqual(reader.assertions,(5,['zh']*5))
+            self.assertEqual(recover_text(reader,im,q,alt[1:],4,(3,4,3,5,3,3)),(q,alt[1:]))
+            self.assertEqual(reader.calls,1)
+            wrong=Reader(['错误','关闭','确定','取消','返回'])
+            self.assertEqual(recover_text(wrong,im,q,ls,4,(3,4,3,5,3,3)),(q,ls))
+    def test_adaptive_character_and_threshold_routes(self):
+        event=NAMES.index('危险任务')
+        monkey=ROLES['小猴（悟空）']; rabbit=ROLES['小玉（玉兔）']
+        self.assertEqual(recommend(event,monkey,1)[0]['index'],1)
+        self.assertEqual(recommend(event,rabbit,1)[0]['index'],4)
+        # Same total stats, very different terminal question coverage.
+        attack=(10,4,4,4,4,4); luck=(4,4,4,4,10,4)
+        self.assertEqual(sum(attack),sum(luck))
+        self.assertGreater(estimate(attack,10),estimate(luck,10))
+        # Raising battle beyond every final threshold adds no expected final score.
+        self.assertEqual(estimate(attack,10),estimate((11,4,4,4,4,4),10))
+        self.assertEqual(estimate((10,4,4,4,4,0),10),0.)
+    def test_opening_close_score_route(self):
+        e=NAMES.index('商品买卖必备')
+        rows=recommend(e,ROLES['小玉（玉兔）'],1)
+        best=rows[0];second=next(r for r in rows if r['index']==2)
+        self.assertEqual(best['index'],4)
+        self.assertTrue(best['route_note'])
+        self.assertGreater(second['value'],best['value'])
+        self.assertLessEqual(second['value']-best['value'],1.)
+        for initial in ROLES.values():
+            for event in GROUP[1]:
+                rows=recommend(event,initial,1);best=rows[0]
+                top=max((r for r in rows if not r['dominated']),key=lambda r:r['value'])
+                self.assertFalse(best['dominated'])
+                if best.get('route_note'):
+                    self.assertEqual(best['score'],top['score'])
+                    self.assertEqual(best['after'][-1],top['after'][-1])
+                    self.assertLessEqual(top['value']-best['value'],1.)
+    def test_short_camp_options_retry(self):
+        q='在联盟集会所前遇到观音菩萨，她邀请你加入联盟阵营。你决定加入'
+        initial=['','虎阵营','','']
+        labels=['加入青龙阵营','加入白虎阵营','加入朱雀阵营','加入玄武阵营']
+        event=NAMES.index('观音邀请加阵营')
+        self.assertIsNone(recognize(q,initial,stage_hint=3)[0])
+        class Reader:
+            def __init__(self,short):self.short=short;self.calls=[]
+            def read(self,images,languages):
+                self.calls.append(len(images));return ['',*initial] if len(images)==5 else self.short
+        with Image.new('RGB',(940,590),(10,31,22)) as im:
+            good=Reader(labels)
+            title,read=recover_text(good,im,q,initial,6,(8,4,4,6,3,3))
+            self.assertEqual(recognize(title,read,stage_hint=3)[0],event)
+            self.assertEqual(good.calls,[5,4])
+            # Wrong order or no corroborating option evidence must still be rejected.
+            self.assertEqual(recover_text(Reader(labels[::-1]),im,q,initial,6,(8,4,4,6,3,3)),(q,initial))
+            self.assertEqual(recover_text(Reader(['','','','']),im,q,initial,6,(8,4,4,6,3,3)),(q,initial))
+        self.assertEqual(recommend(event,(8,4,4,6,3,3),6)[0]['index'],2)
     def test_unknown(self):
         for lines in [['','','',''],['设置','关闭','确认','退出'],['攻击','攻击','攻击','攻击']]:
             self.assertIsNone(recognize('',lines)[0])

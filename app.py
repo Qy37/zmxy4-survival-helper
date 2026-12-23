@@ -12,7 +12,7 @@ if sys.platform=='win32':
     except Exception: pass
 class Coach:
     def __init__(self,root):
-        self.root=root;root.title('小宁 · 生存大冒险指南 v1.10')
+        self.root=root;root.title('小宁 · 生存大冒险指南 v1.14')
         height=min(850,max(440,root.winfo_screenheight()-90));root.geometry(f'500x{height}');root.minsize(470,min(610,height))
         self.timer=None;self.rect=None;self.hwnd=None;self.running=False;self.generation=0;self.busy=False;self.ocr=None
         self.qin=queue.Queue();self.qout=queue.Queue();self.learned=learned.load();self.last_ocr=None;self.last_confirmed=None;self.top_candidate=None
@@ -173,7 +173,13 @@ class Coach:
         if event is None:
             self.stable=None;self.stable_count=0
             self.event.set('')
-            self.top_candidate=alternatives[0][0] if alternatives and alternatives[0][1]>=.35 else None
+            mismatch=None
+            if progress_q is not None:
+                unrestricted,_,other=recognize(question,lines,self.learned)
+                if unrestricted is not None and EVENTS[NAMES[unrestricted]]['stage']!=STAGE.get(progress_q):
+                    mismatch=NAMES[unrestricted]
+                    alternatives=other
+            self.top_candidate=alternatives[0][0] if not mismatch and alternatives and alternatives[0][1]>=.35 else None
             self.quick.configure(text='确认：'+self.top_candidate if self.top_candidate else '确认首选候选',state='normal' if self.top_candidate else 'disabled')
             if progress_q is not None and progress_q>1 and None in attrs:
                 attrs=infer_attributes(self.last_confirmed,progress_q,score,attrs)
@@ -185,7 +191,11 @@ class Coach:
             names=[name for name,_ in alternatives]
             self.cb.configure(values=names+[n for n in NAMES if n not in names])
             self.clear('未可靠匹配，暂不推荐','候选：'+str(alternatives))
-            self.status.set('题目不确定，已保留本帧数值。若网页/微端有边框，请手动框选完整游戏画面。');return
+            if mismatch:
+                self.status.set('题目像「'+mismatch+'」，但与画面题号阶段不一致，暂不推荐。请核对题号和题目。')
+            else:
+                self.status.set('题目不确定，已保留本帧数值。若网页/微端有边框，请手动框选完整游戏画面。')
+            return
         self.top_candidate=None;self.quick.configure(text='确认首选候选',state='disabled')
         self.event.set(NAMES[event])
         stage=EVENTS[NAMES[event]]['stage'];qs=[k for k,v in STAGE.items() if v==stage]
@@ -274,6 +284,7 @@ class Coach:
         for r in sorted(rows,key=lambda x:x['index']):
             changes='、'.join(a+f'{n:+}' for a,n in zip(ATTR,r['delta']) if n) or '无'
             flag=' ▲推荐' if r==best else (' · 有更优选项' if r.get('dominated') else '')
+            if r.get('route_note'):flag+='（'+r['route_note']+'）'
             pred=f"预计本轮总分 {score+r['total']:.1f}" if score is not None else f"本关及后续估计 {r['total']:.1f}"
             buf.append(f"{r['index']}. {r['text']}{flag}\n  本关{r['score']}分 · {'成功' if r['success'] else '失败'} · 属性{changes}\n  {pred}分"+(' · 数据待核' if r['uncertain'] else ''))
         self.result.configure(state='normal');self.result.delete('1.0','end');self.result.insert('end','\n\n'.join(buf));self.result.configure(state='disabled')

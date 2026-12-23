@@ -2,7 +2,7 @@
 import io, base64, json, os, subprocess, sys, re
 from pathlib import Path
 from PIL import Image,ImageGrab,ImageOps,ImageDraw,ImageFont
-from solver import UI,ATTR
+from solver import UI,ATTR,STAGE,recognize
 ROOT=Path(__file__).resolve().parent
 class WindowsOCR:
     def __init__(self):
@@ -126,9 +126,107 @@ def fallback_numbers(ocr,digit_crops,raw,nums):
         if len(valid)>=2 and len(set(valid))==1:nums[i]=valid[0]
     return nums
 
+def text_rois(layout):
+    # Upstream option boxes are only 410 units wide, which can cut off the
+    # distinguishing end of long options. Same left edge/height; extend to
+    # the actual right edge of the question panel, not adjacent rows.
+    qx,qy,qw,qh=layout['question_roi']
+    question=(qx,qy,max(qw,1050-qx),qh)
+    options=[(x,y,max(w,1050-x),h) for x,y,w,h in layout['option_ocr_rois']]
+    return [question,*options]
+
+def text_ink_image(image,question=False):
+    """Alternative high-contrast OCR view; entirely in RAM, no screenshot files."""
+    rgb=image.convert('RGB')
+    out=Image.new('L',rgb.size,255)
+    try:
+        if question:
+            ink=lambda r,g,b: r>=145 and g>=65 and r-g>=18 and g-b>=24
+        else:
+            ink=lambda r,g,b: min(r,g,b)>=125 and max(r,g,b)-min(r,g,b)<=85
+        out.putdata([0 if ink(r,g,b) else 255 for r,g,b in rgb.getdata()])
+        return out.convert('RGB')
+    finally:
+        rgb.close()
+        out.close()
+
+def tight_option_image(image,roi):
+    """Short-text retry: zoom the start of the row, isolate ink and add margins.
+
+    Only used after full-width OCR fails; long options are still read in full first.
+    All processing stays in RAM.
+    """
+    x,y,w,h=roi
+    with crop(image,(x,y,min(w,290),h),3) as part:
+        with text_ink_image(part) as ink:
+            with ink.convert('L') as gray:
+                with ImageOps.invert(gray) as mask: bbox=mask.getbbox()
+            if not bbox:return ink.copy()
+            with ink.crop(bbox) as body:
+                ratio=min(1.8,max(1.,48/max(1,body.height)))
+                with body.resize((max(1,round(body.width*ratio)),max(1,round(body.height*ratio))),Image.Resampling.LANCZOS) as bigger:
+                    return ImageOps.expand(bigger,border=18,fill='white')
+
+def matching_retry(question,lines,alt_question,alt_lines,stage):
+    """Try reliable row-preserving evidence from either view; never guess by title alone."""
+    if len(alt_lines)!=4:return None
+    merged=tuple(b if b.strip() else a for a,b in zip(lines,alt_lines))
+    longest=tuple(b if len(b.strip())>len(a.strip()) else a for a,b in zip(lines,alt_lines))
+    matches=[];tested=set()
+    for title in (question,alt_question):
+        for out in (tuple(alt_lines),merged,longest):
+            key=(title,out)
+            if key in tested:continue
+            tested.add(key)
+            e,conf,_=recognize(title,out,stage_hint=stage)
+            if e is not None:matches.append((e,conf,title,out))
+    if not matches or len({r[0] for r in matches})!=1:return None
+    _,_,title,out=max(matches,key=lambda r:(r[1],len(r[2]),sum(map(len,r[3]))))
+    return title,list(out)
+
+def recover_text(ocr,image,question,lines,q,attrs):
+    stage=STAGE.get(q)
+    if recognize(question,lines,stage_hint=stage)[0] is not None:
+        return question,lines
+    if q is None and sum(x is not None for x in attrs)<3 and not any(v.strip() for v in lines):
+        return question,lines
+    rois=text_rois(UI['layout']);alt_question=question;alt_lines=list(lines)
+    crops=[]
+    try:
+        for i,roi in enumerate(rois):
+            with crop(image,roi) as part:
+                crops.append(text_ink_image(part,question=i==0))
+        alt=ocr.read(crops,['zh']*len(crops))
+        if len(alt)==5:
+            alt_question,alt_lines=alt[0],alt[1:5]
+            match=matching_retry(question,lines,alt_question,alt_lines,stage)
+            if match:return match
+    except (RuntimeError,OSError,ValueError):
+        pass
+    finally:
+        for part in crops:part.close()
+    # Windows OCR can miss short labels in a mostly empty wide strip. Recover
+    # the left text area with an independent tighter crop, retaining recognized
+    # title/rows from the full-width passes when the tight view is incomplete.
+    crops=[]
+    try:
+        for roi in rois[1:]:crops.append(tight_option_image(image,roi))
+        short=ocr.read(crops,['zh']*len(crops))
+        if len(short)==4:
+            a=matching_retry(question,lines,alt_question,short,stage)
+            b=matching_retry(question,alt_lines,alt_question,short,stage)
+            if a and b:
+                if recognize(*a,stage_hint=stage)[0]==recognize(*b,stage_hint=stage)[0]:return a
+            elif a or b:return a or b
+    except (RuntimeError,OSError,ValueError):
+        pass
+    finally:
+        for part in crops:part.close()
+    return question,lines
+
 def read_frame(ocr,image):
     l=UI['layout']
-    text_crops=[crop(image,l['question_roi']),*[crop(image,r) for r in l['option_ocr_rois']],crop(image,l['character_roi'],3)]
+    text_crops=[*[crop(image,r) for r in text_rois(l)],crop(image,l['character_roi'],3)]
     digit_crops=[crop(image,(l['attr_rows'][a][0]-5,l['attr_rows'][a][1]-2,l['attr_rows'][a][2]+11,l['attr_rows'][a][3]+4),2) for a in ATTR]
     score_crop=crop(image,(65,99,105,37),2)
     crops=text_crops+[digit_image(im,t) for im in digit_crops for t in (195,230)]+[digit_image(score_crop,t) for t in (155,190)]
@@ -142,7 +240,8 @@ def read_frame(ocr,image):
     score=agree_numbers(*texts[18:20],max_value=100)
     q=progress_question(image)
     if q==1 and score is None:score=0 # confirmed initial progress implies zero earned points
-    return texts[0],texts[1:5],texts[5],tuple(nums),raw,score,q
+    question,lines=recover_text(ocr,image,texts[0],texts[1:5],q,nums)
+    return question,lines,texts[5],tuple(nums),raw,score,q
 def capture(rect):
     return ImageGrab.grab(bbox=rect,all_screens=True).convert('RGB')
 
